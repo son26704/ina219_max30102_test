@@ -1,0 +1,35 @@
+# ESP-IDF / CMake build output
+build/
+build_*/
+
+# Generated CMake/Ninja files (when generated outside build/)
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+*.ninja
+.ninja_*
+
+# ESP-IDF generated configuration
+sdkconfig
+sdkconfig.old
+sdkconfig.*.old
+
+# Firmware/build artifacts
+*.elf
+*.bin
+*.map
+*.hex
+
+# Logs and local runtime output
+log/
+
+# IDE/editor local settings
+.vscode/
+
+# OS/editor temp files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
