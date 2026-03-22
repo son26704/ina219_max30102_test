@@ -9,6 +9,7 @@
 #include "driver/i2c.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 
 #define TAG "SYS_DEMO"
 
@@ -54,6 +55,57 @@
 #define REG_LED1_PA 0x0C
 #define REG_LED2_PA 0x0D
 #define REG_PART_ID 0xFF
+
+typedef struct
+{
+    uint8_t fifo_config;
+    uint8_t spo2_config;
+    uint8_t led1_pa;
+    uint8_t led2_pa;
+    uint8_t mode_config;
+    uint8_t profile_id;
+    const char *name;
+} max30102_profile_t;
+
+static const max30102_profile_t PROFILE_100SPS_MED = {
+    .fifo_config = 0x50,
+    .spo2_config = 0x27,
+    .led1_pa = 0x24,
+    .led2_pa = 0x24,
+    .mode_config = 0x03,
+    .profile_id = 0,
+    .name = "100sps_med",
+};
+
+static const max30102_profile_t PROFILE_25SPS_LOW = {
+    .fifo_config = 0x30,
+    .spo2_config = 0x23,
+    .led1_pa = 0x0C,
+    .led2_pa = 0x0C,
+    .mode_config = 0x03,
+    .profile_id = 1,
+    .name = "25sps_low",
+};
+
+static const max30102_profile_t PROFILE_50SPS_MED = {
+    .fifo_config = 0x50,
+    .spo2_config = 0x25,
+    .led1_pa = 0x18,
+    .led2_pa = 0x18,
+    .mode_config = 0x03,
+    .profile_id = 2,
+    .name = "50sps_med",
+};
+
+#define ACTIVE_PROFILE_INDEX 2 // 0=100sps_med, 1=25sps_low, 2=50sps_med
+
+static const max30102_profile_t *const PROFILE_TABLE[] = {
+    &PROFILE_100SPS_MED,
+    &PROFILE_25SPS_LOW,
+    &PROFILE_50SPS_MED,
+};
+
+static const size_t PROFILE_TABLE_SIZE = sizeof(PROFILE_TABLE) / sizeof(PROFILE_TABLE[0]);
 
 static esp_err_t i2c_master_init(void)
 {
@@ -121,7 +173,7 @@ static esp_err_t ina219_read_all(float *bus_v, float *shunt_mv,
     uint16_t raw_bus = 0, raw_power = 0;
     int16_t raw_shunt = 0, raw_current = 0;
 
-    // bus
+    // bus voltage
     {
         uint16_t raw;
         ESP_ERROR_CHECK(ina219_read_reg16(INA219_REG_BUS_V, &raw));
@@ -130,7 +182,7 @@ static esp_err_t ina219_read_all(float *bus_v, float *shunt_mv,
         *bus_v = bus_raw * 0.004f;
     }
 
-    // shunt
+    // shunt voltage
     {
         uint16_t raw_u16;
         ESP_ERROR_CHECK(ina219_read_reg16(INA219_REG_SHUNT_V, &raw_u16));
@@ -138,7 +190,7 @@ static esp_err_t ina219_read_all(float *bus_v, float *shunt_mv,
         *shunt_mv = raw_shunt * 0.01f;
     }
 
-    // current reg
+    // current register
     {
         uint16_t raw_u16;
         ESP_ERROR_CHECK(ina219_read_reg16(INA219_REG_CURRENT, &raw_u16));
@@ -146,7 +198,7 @@ static esp_err_t ina219_read_all(float *bus_v, float *shunt_mv,
         *current_ma_reg = raw_current * (INA219_CURRENT_LSB_A * 1000.0f);
     }
 
-    // power reg
+    // power register
     {
         uint16_t raw_u16;
         ESP_ERROR_CHECK(ina219_read_reg16(INA219_REG_POWER, &raw_u16));
@@ -154,9 +206,9 @@ static esp_err_t ina219_read_all(float *bus_v, float *shunt_mv,
         *power_mw_reg = raw_power * 2.0f;
     }
 
-    // manual
-    *current_ma_manual = (*shunt_mv) / INA219_RSHUNT_OHM;
-    *power_mw_manual = (*bus_v) * (*current_ma_manual);
+    // manual calculation
+    *current_ma_manual = (*shunt_mv) / INA219_RSHUNT_OHM; // mV / ohm = mA
+    *power_mw_manual = (*bus_v) * (*current_ma_manual);   // V * mA = mW
 
     return ESP_OK;
 }
@@ -206,8 +258,13 @@ static esp_err_t max30102_reset(void)
     return ESP_OK;
 }
 
-static esp_err_t max30102_init_default(void)
+static esp_err_t max30102_apply_profile(const max30102_profile_t *profile)
 {
+    if (profile == NULL)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+
     ESP_ERROR_CHECK(max30102_reset());
 
     ESP_ERROR_CHECK(max30102_write_reg(REG_INTR_ENABLE_1, 0x00));
@@ -217,20 +274,23 @@ static esp_err_t max30102_init_default(void)
     ESP_ERROR_CHECK(max30102_write_reg(REG_OVF_COUNTER, 0x00));
     ESP_ERROR_CHECK(max30102_write_reg(REG_FIFO_RD_PTR, 0x00));
 
-    // averaging = 4, rollover enable
-    ESP_ERROR_CHECK(max30102_write_reg(REG_FIFO_CONFIG, 0x50));
-
-    // ADC range=4096nA, sample rate=100sps, pulse width=411us(18-bit)
-    ESP_ERROR_CHECK(max30102_write_reg(REG_SPO2_CONFIG, 0x27));
-
-    // medium LED current
-    ESP_ERROR_CHECK(max30102_write_reg(REG_LED1_PA, 0x24));
-    ESP_ERROR_CHECK(max30102_write_reg(REG_LED2_PA, 0x24));
-
-    // SpO2 mode: RED + IR
-    ESP_ERROR_CHECK(max30102_write_reg(REG_MODE_CONFIG, 0x03));
+    ESP_ERROR_CHECK(max30102_write_reg(REG_FIFO_CONFIG, profile->fifo_config));
+    ESP_ERROR_CHECK(max30102_write_reg(REG_SPO2_CONFIG, profile->spo2_config));
+    ESP_ERROR_CHECK(max30102_write_reg(REG_LED1_PA, profile->led1_pa));
+    ESP_ERROR_CHECK(max30102_write_reg(REG_LED2_PA, profile->led2_pa));
+    ESP_ERROR_CHECK(max30102_write_reg(REG_MODE_CONFIG, profile->mode_config));
 
     return ESP_OK;
+}
+
+static uint32_t millis_now(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000ULL);
+}
+
+static void log_csv_header(void)
+{
+    printf("timestamp_ms,profile_id,red,ir,bus_v,current_ma,power_mw\n");
 }
 
 static bool max30102_data_available(void)
@@ -266,7 +326,7 @@ static esp_err_t max30102_read_sample(uint32_t *red, uint32_t *ir)
 
 void app_main(void)
 {
-    ESP_LOGI(TAG, "==== INA219 + MAX30102 demo start ====");
+    ESP_LOGI(TAG, "==== MAX30102 RAW LOGGER START ====");
 
     ESP_ERROR_CHECK(i2c_master_init());
 
@@ -281,48 +341,55 @@ void app_main(void)
     ESP_ERROR_CHECK(max30102_read_reg(REG_PART_ID, &part_id));
     ESP_LOGI(TAG, "MAX30102 PART_ID=0x%02X", part_id);
 
-    // Measure power before MAX30102 active
-    float bus_v, shunt_mv, current_ma_reg, power_mw_reg, current_ma_manual, power_mw_manual;
-    ESP_ERROR_CHECK(ina219_read_all(&bus_v, &shunt_mv, &current_ma_reg, &power_mw_reg,
-                                    &current_ma_manual, &power_mw_manual));
-    ESP_LOGI(TAG, "Before MAX init: BUS=%.3fV SHUNT=%.3fmV I_MAN=%.3fmA P_MAN=%.3fmW",
-             bus_v, shunt_mv, current_ma_manual, power_mw_manual);
+    size_t active_profile_idx = (ACTIVE_PROFILE_INDEX < PROFILE_TABLE_SIZE) ? ACTIVE_PROFILE_INDEX : 0U;
+    const max30102_profile_t *active_profile = PROFILE_TABLE[active_profile_idx];
+    ESP_ERROR_CHECK(max30102_apply_profile(active_profile));
+    ESP_LOGI(TAG, "MAX30102 profile applied: %s", active_profile->name);
+    ESP_LOGI(TAG, "Fixed profile mode (ACTIVE_PROFILE_INDEX=%u)", (unsigned int)active_profile_idx);
 
-    // Init MAX30102 (this should increase power consumption)
-    ESP_ERROR_CHECK(max30102_init_default());
-    ESP_LOGI(TAG, "MAX30102 init done");
+    log_csv_header();
 
-    uint32_t latest_red = 0;
-    uint32_t latest_ir = 0;
-    int print_count = 0;
+    float last_bus_v = 0.0f;
+    float last_i_man = 0.0f;
+    float last_p_man = 0.0f;
+    uint32_t last_ina_read_ms = 0;
 
     while (1)
     {
-        if (max30102_data_available())
+        uint32_t now_ms = millis_now();
+
+        if ((now_ms - last_ina_read_ms) >= 100U)
         {
-            uint32_t r_temp = 0, i_temp = 0;
-            if (max30102_read_sample(&r_temp, &i_temp) == ESP_OK)
+            float shunt_mv = 0.0f;
+            float i_reg = 0.0f;
+            float p_reg = 0.0f;
+
+            if (ina219_read_all(&last_bus_v, &shunt_mv, &i_reg, &p_reg, &last_i_man, &last_p_man) == ESP_OK)
             {
-                latest_red = r_temp;
-                latest_ir = i_temp;
+                last_ina_read_ms = now_ms;
             }
         }
 
-        print_count++;
-        if (print_count >= 50)
+        while (max30102_data_available())
         {
-            print_count = 0;
+            uint32_t red = 0;
+            uint32_t ir = 0;
+            if (max30102_read_sample(&red, &ir) != ESP_OK)
+            {
+                break;
+            }
 
-            float bus_v, shunt_mv, i_reg, p_reg, i_man, p_man;
-
-            ina219_read_all(&bus_v, &shunt_mv, &i_reg, &p_reg, &i_man, &p_man);
-
-            printf("BUS=%.3fV, SHUNT=%.3fmV, I_REG=%.3fmA, P_REG=%.3fmW, "
-                   "I_MAN=%.3fmA, P_MAN=%.3fmW, RED=%" PRIu32 ", IR=%" PRIu32 "\n",
-                   bus_v, shunt_mv, i_reg, p_reg, i_man, p_man,
-                   latest_red, latest_ir);
+            uint32_t ts = millis_now();
+            printf("%" PRIu32 ",%u,%" PRIu32 ",%" PRIu32 ",%.3f,%.3f,%.3f\n",
+                   ts,
+                   active_profile->profile_id,
+                   red,
+                   ir,
+                   last_bus_v,
+                   last_i_man,
+                   last_p_man);
         }
 
-        vTaskDelay(pdMS_TO_TICKS(10));
+        vTaskDelay(pdMS_TO_TICKS(1));
     }
 }
