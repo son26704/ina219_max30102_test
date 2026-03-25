@@ -38,6 +38,8 @@
 #define INA219_CURRENT_LSB_A 0.0001f
 #define INA219_CAL_VALUE 0x1000
 #define INA219_CONFIG_VALUE 0x399F
+#define INA219_READ_RETRIES 3U
+#define INA219_RETRY_DELAY_MS 2U
 
 // =========================
 // MAX30102
@@ -64,36 +66,40 @@ typedef struct
     uint8_t led1_pa;
     uint8_t led2_pa;
     uint8_t mode_config;
+    uint16_t sample_rate_hz;
     uint8_t profile_id;
     const char *name;
 } max30102_profile_t;
 
 static const max30102_profile_t PROFILE_100SPS_MED = {
-    .fifo_config = 0x50,
+    .fifo_config = 0x00,
     .spo2_config = 0x27,
     .led1_pa = 0x24,
     .led2_pa = 0x24,
     .mode_config = 0x03,
+    .sample_rate_hz = 100,
     .profile_id = 0,
     .name = "100sps_med",
 };
 
-static const max30102_profile_t PROFILE_25SPS_LOW = {
-    .fifo_config = 0x30,
-    .spo2_config = 0x23,
+static const max30102_profile_t PROFILE_50SPS_LOW = {
+    .fifo_config = 0x00,
+    .spo2_config = 0x25,
     .led1_pa = 0x0C,
     .led2_pa = 0x0C,
     .mode_config = 0x03,
+    .sample_rate_hz = 50,
     .profile_id = 1,
-    .name = "25sps_low",
+    .name = "50sps_low",
 };
 
 static const max30102_profile_t PROFILE_50SPS_MED = {
-    .fifo_config = 0x50,
+    .fifo_config = 0x00,
     .spo2_config = 0x25,
     .led1_pa = 0x18,
     .led2_pa = 0x18,
     .mode_config = 0x03,
+    .sample_rate_hz = 50,
     .profile_id = 2,
     .name = "50sps_med",
 };
@@ -102,22 +108,30 @@ static const max30102_profile_t PROFILE_50SPS_MED = {
 #define RUN_MODE_ADAPTIVE 1
 #define RUN_MODE RUN_MODE_ADAPTIVE
 
-#define ACTIVE_PROFILE_INDEX 0 // fixed mode only: 0=100sps_med, 1=25sps_low, 2=50sps_med
+#define ACTIVE_PROFILE_INDEX 2 // fixed mode only: 0=100sps_med, 1=50sps_low, 2=50sps_med
 
 #define ADAPTIVE_PROFILE_NORMAL_IDX 2 // 50sps_med
 #define ADAPTIVE_PROFILE_HIGH_IDX 0   // 100sps_med
 
-#define SCHED_WINDOW_SAMPLES 200U
-#define SCHED_STD_MIN 1200.0f
-#define SCHED_PTP_MIN 3500.0f
-#define SCHED_DIFF_HARD 0.80f
-#define SCHED_DIFF_EASY 0.60f
-#define SCHED_GOOD_WINDOWS_TO_DOWN 2U
-#define SCHED_COOLDOWN_WINDOWS 1U
+#define SCHED_WINDOW_SEC 4U
+#define SCHED_WINDOW_MAX_SAMPLES 512U
+#define SCHED_STD_MIN 250.0f
+#define SCHED_PTP_MIN 1000.0f
+#define SCHED_PTP_MAX 120000.0f
+#define SCHED_AC_MIN 0.40f
+#define SCHED_AC_HARD 0.30f
+#define SCHED_AC_EASY 0.45f
+#define SCHED_DIFF_HARD 0.70f
+#define SCHED_DIFF_EASY 0.55f
+#define SCHED_GOOD_WINDOWS_TO_DOWN 1U
+#define SCHED_COOLDOWN_WINDOWS 2U
+#define SCHED_HR_BPM_MIN 40U
+#define SCHED_HR_BPM_MAX 180U
+#define SCHED_HP_TAU_SEC 0.8f
 
 static const max30102_profile_t *const PROFILE_TABLE[] = {
     &PROFILE_100SPS_MED,
-    &PROFILE_25SPS_LOW,
+    &PROFILE_50SPS_LOW,
     &PROFILE_50SPS_MED,
 };
 
@@ -132,7 +146,10 @@ typedef enum
 typedef struct
 {
     scheduler_state_t state;
+    float current_fs_hz;
+    uint32_t window_samples_target;
     uint32_t sample_count;
+    float ir_buf[SCHED_WINDOW_MAX_SAMPLES];
     float ir_sum;
     float ir_sum_sq;
     uint32_t ir_min;
@@ -140,14 +157,18 @@ typedef struct
     uint32_t good_windows;
     uint32_t cooldown_windows;
     uint8_t last_quality_pass;
+    float last_ac_best;
     float last_difficulty_proxy;
 } scheduler_ctx_t;
+
+static scheduler_ctx_t g_scheduler;
 
 static esp_err_t max30102_write_reg(uint8_t reg, uint8_t value);
 static esp_err_t max30102_read_reg(uint8_t reg, uint8_t *value);
 static esp_err_t max30102_read_multi(uint8_t reg, uint8_t *buf, size_t len);
 static esp_err_t max30102_reset(void);
 static esp_err_t max30102_apply_profile(const max30102_profile_t *profile);
+static void max30102_dump_profile_regs(const char *name);
 
 static const max30102_profile_t *profile_for_state(scheduler_state_t state)
 {
@@ -176,20 +197,44 @@ static void scheduler_reset_window(scheduler_ctx_t *ctx)
     ctx->ir_max = 0U;
 }
 
-static void scheduler_init(scheduler_ctx_t *ctx, scheduler_state_t initial_state)
+static void scheduler_update_window_target(scheduler_ctx_t *ctx, const max30102_profile_t *profile)
+{
+    float fs = (profile != NULL && profile->sample_rate_hz > 0U) ? (float)profile->sample_rate_hz : 50.0f;
+    uint32_t target = (uint32_t)(fs * (float)SCHED_WINDOW_SEC);
+
+    if (target < 100U)
+    {
+        target = 100U;
+    }
+    if (target > SCHED_WINDOW_MAX_SAMPLES)
+    {
+        target = SCHED_WINDOW_MAX_SAMPLES;
+    }
+
+    ctx->current_fs_hz = fs;
+    ctx->window_samples_target = target;
+}
+
+static void scheduler_init(scheduler_ctx_t *ctx, scheduler_state_t initial_state, const max30102_profile_t *initial_profile)
 {
     ctx->state = initial_state;
     ctx->good_windows = 0;
     ctx->cooldown_windows = 0;
     ctx->last_quality_pass = 1;
+    ctx->last_ac_best = 0.0f;
     ctx->last_difficulty_proxy = 0.5f;
+    scheduler_update_window_target(ctx, initial_profile);
     scheduler_reset_window(ctx);
 }
 
 static void scheduler_push_sample(scheduler_ctx_t *ctx, uint32_t ir)
 {
     float ir_f = (float)ir;
-    ctx->sample_count++;
+    if (ctx->sample_count < SCHED_WINDOW_MAX_SAMPLES)
+    {
+        ctx->ir_buf[ctx->sample_count] = ir_f;
+        ctx->sample_count++;
+    }
     ctx->ir_sum += ir_f;
     ctx->ir_sum_sq += ir_f * ir_f;
     if (ir < ctx->ir_min)
@@ -204,7 +249,7 @@ static void scheduler_push_sample(scheduler_ctx_t *ctx, uint32_t ir)
 
 static bool scheduler_window_ready(const scheduler_ctx_t *ctx)
 {
-    return ctx->sample_count >= SCHED_WINDOW_SAMPLES;
+    return ctx->sample_count >= ctx->window_samples_target;
 }
 
 static float clamp_unit(float v)
@@ -220,32 +265,161 @@ static float clamp_unit(float v)
     return v;
 }
 
+static float scheduler_compute_ac_best(const float *x, uint32_t n, float fs_hz)
+{
+    if (x == NULL || n < 32U || fs_hz < 1.0f)
+    {
+        return 0.0f;
+    }
+
+    float mean = 0.0f;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        mean += x[i];
+    }
+    mean /= (float)n;
+
+    float denom = 0.0f;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        float d = x[i] - mean;
+        denom += d * d;
+    }
+    if (denom < 1e-6f)
+    {
+        return 0.0f;
+    }
+
+    uint32_t lag_min = (uint32_t)(fs_hz * 60.0f / (float)SCHED_HR_BPM_MAX);
+    uint32_t lag_max = (uint32_t)(fs_hz * 60.0f / (float)SCHED_HR_BPM_MIN);
+
+    if (lag_min < 1U)
+    {
+        lag_min = 1U;
+    }
+    if (lag_max >= n)
+    {
+        lag_max = n - 1U;
+    }
+    if (lag_max <= lag_min)
+    {
+        return 0.0f;
+    }
+
+    float best = 0.0f;
+    for (uint32_t lag = lag_min; lag <= lag_max; lag++)
+    {
+        float numer = 0.0f;
+        uint32_t limit = n - lag;
+        for (uint32_t i = 0; i < limit; i++)
+        {
+            numer += (x[i] - mean) * (x[i + lag] - mean);
+        }
+        float ac = numer / denom;
+        if (ac > best)
+        {
+            best = ac;
+        }
+    }
+
+    return clamp_unit(best);
+}
+
+static void scheduler_highpass_ema(const float *x, float *y, uint32_t n, float fs_hz)
+{
+    if (x == NULL || y == NULL || n == 0U)
+    {
+        return;
+    }
+
+    float fs = (fs_hz > 1.0f) ? fs_hz : 50.0f;
+    float dt = 1.0f / fs;
+    float alpha = dt / (SCHED_HP_TAU_SEC + dt);
+    if (alpha < 0.001f)
+    {
+        alpha = 0.001f;
+    }
+    if (alpha > 1.0f)
+    {
+        alpha = 1.0f;
+    }
+
+    float lp = x[0];
+    for (uint32_t i = 0; i < n; i++)
+    {
+        lp += alpha * (x[i] - lp);
+        y[i] = x[i] - lp;
+    }
+}
+
 static void scheduler_compute_window_metrics(scheduler_ctx_t *ctx, uint8_t *quality_pass, float *difficulty_proxy)
 {
+    if (ctx->sample_count == 0U)
+    {
+        *quality_pass = 0U;
+        *difficulty_proxy = 1.0f;
+        ctx->last_quality_pass = *quality_pass;
+        ctx->last_ac_best = 0.0f;
+        ctx->last_difficulty_proxy = *difficulty_proxy;
+        return;
+    }
+
+    float hp_buf[SCHED_WINDOW_MAX_SAMPLES];
+    scheduler_highpass_ema(ctx->ir_buf, hp_buf, ctx->sample_count, ctx->current_fs_hz);
+
+    float hp_sum = 0.0f;
+    float hp_sum_sq = 0.0f;
+    float hp_min = hp_buf[0];
+    float hp_max = hp_buf[0];
+    for (uint32_t i = 0; i < ctx->sample_count; i++)
+    {
+        float v = hp_buf[i];
+        hp_sum += v;
+        hp_sum_sq += v * v;
+        if (v < hp_min)
+        {
+            hp_min = v;
+        }
+        if (v > hp_max)
+        {
+            hp_max = v;
+        }
+    }
+
     float n = (float)ctx->sample_count;
-    float mean = ctx->ir_sum / n;
-    float var = (ctx->ir_sum_sq / n) - (mean * mean);
+    float mean = hp_sum / n;
+    float var = (hp_sum_sq / n) - (mean * mean);
     if (var < 0.0f)
     {
         var = 0.0f;
     }
     float std = sqrtf(var);
-    float ptp = (float)(ctx->ir_max - ctx->ir_min);
+    float ptp = hp_max - hp_min;
+    float ac_best = scheduler_compute_ac_best(hp_buf, ctx->sample_count, ctx->current_fs_hz);
 
-    *quality_pass = (std >= SCHED_STD_MIN && ptp >= SCHED_PTP_MIN) ? 1U : 0U;
+    bool amplitude_ok = (std >= SCHED_STD_MIN) && (ptp >= SCHED_PTP_MIN) && (ptp <= SCHED_PTP_MAX);
+    bool periodic_ok = (ac_best >= SCHED_AC_MIN);
 
-    float std_score = clamp_unit(std / (SCHED_STD_MIN * 2.0f));
-    float ptp_score = clamp_unit(ptp / (SCHED_PTP_MIN * 2.0f));
-    float quality_score = 0.5f * (std_score + ptp_score);
-    *difficulty_proxy = 1.0f - quality_score;
+    *quality_pass = (amplitude_ok && periodic_ok) ? 1U : 0U;
+
+    if (amplitude_ok)
+    {
+        *difficulty_proxy = clamp_unit(1.0f - ac_best);
+    }
+    else
+    {
+        *difficulty_proxy = 1.0f;
+    }
 
     ctx->last_quality_pass = *quality_pass;
+    ctx->last_ac_best = ac_best;
     ctx->last_difficulty_proxy = *difficulty_proxy;
 }
 
 static bool scheduler_maybe_switch(
     scheduler_ctx_t *ctx,
     uint8_t quality_pass,
+    float ac_best,
     float difficulty_proxy,
     const max30102_profile_t **active_profile,
     size_t *active_profile_idx)
@@ -260,7 +434,7 @@ static bool scheduler_maybe_switch(
 
     if (ctx->state == SCHED_STATE_NORMAL)
     {
-        if (quality_pass == 0U || difficulty_proxy >= SCHED_DIFF_HARD)
+        if (quality_pass == 0U || ac_best <= SCHED_AC_HARD || difficulty_proxy >= SCHED_DIFF_HARD)
         {
             ctx->state = SCHED_STATE_HIGH;
             ctx->good_windows = 0;
@@ -269,7 +443,7 @@ static bool scheduler_maybe_switch(
     }
     else
     {
-        if (quality_pass == 1U && difficulty_proxy <= SCHED_DIFF_EASY)
+        if (quality_pass == 1U && ac_best >= SCHED_AC_EASY && difficulty_proxy <= SCHED_DIFF_EASY)
         {
             ctx->good_windows++;
             if (ctx->good_windows >= SCHED_GOOD_WINDOWS_TO_DOWN)
@@ -299,12 +473,14 @@ static bool scheduler_maybe_switch(
                 }
             }
             *active_profile = target;
+            scheduler_update_window_target(ctx, target);
             ctx->cooldown_windows = SCHED_COOLDOWN_WINDOWS;
             ESP_LOGI(TAG,
-                     "Scheduler switch -> state=%u profile=%s q=%u diff=%.3f",
+                     "Scheduler switch -> state=%u profile=%s q=%u ac=%.3f diff=%.3f win=%u",
                      (unsigned int)ctx->state,
                      target->name,
                      (unsigned int)quality_pass,
+                     (double)ac_best,
                      (double)difficulty_proxy);
         }
         else
@@ -369,6 +545,24 @@ static esp_err_t ina219_read_reg16(uint8_t reg, uint16_t *value)
     return ESP_OK;
 }
 
+static esp_err_t ina219_read_reg16_retry(uint8_t reg, uint16_t *value)
+{
+    esp_err_t err = ESP_FAIL;
+    for (uint32_t attempt = 0; attempt < INA219_READ_RETRIES; attempt++)
+    {
+        err = ina219_read_reg16(reg, value);
+        if (err == ESP_OK)
+        {
+            return ESP_OK;
+        }
+        if (attempt + 1U < INA219_READ_RETRIES)
+        {
+            vTaskDelay(pdMS_TO_TICKS(INA219_RETRY_DELAY_MS));
+        }
+    }
+    return err;
+}
+
 static esp_err_t ina219_init(void)
 {
     ESP_ERROR_CHECK(ina219_write_reg16(INA219_REG_CONFIG, INA219_CONFIG_VALUE));
@@ -380,43 +574,61 @@ static esp_err_t ina219_read_all(float *bus_v, float *shunt_mv,
                                  float *current_ma_reg, float *power_mw_reg,
                                  float *current_ma_manual, float *power_mw_manual)
 {
+    if (bus_v == NULL || shunt_mv == NULL || current_ma_reg == NULL || power_mw_reg == NULL ||
+        current_ma_manual == NULL || power_mw_manual == NULL)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+
     uint16_t raw_bus = 0, raw_power = 0;
     int16_t raw_shunt = 0, raw_current = 0;
+    esp_err_t err = ESP_OK;
 
-    // bus voltage
     {
         uint16_t raw;
-        ESP_ERROR_CHECK(ina219_read_reg16(INA219_REG_BUS_V, &raw));
+        err = ina219_read_reg16_retry(INA219_REG_BUS_V, &raw);
+        if (err != ESP_OK)
+        {
+            return err;
+        }
         raw_bus = raw;
         uint16_t bus_raw = raw >> 3;
         *bus_v = bus_raw * 0.004f;
     }
 
-    // shunt voltage
     {
         uint16_t raw_u16;
-        ESP_ERROR_CHECK(ina219_read_reg16(INA219_REG_SHUNT_V, &raw_u16));
+        err = ina219_read_reg16_retry(INA219_REG_SHUNT_V, &raw_u16);
+        if (err != ESP_OK)
+        {
+            return err;
+        }
         raw_shunt = (int16_t)raw_u16;
         *shunt_mv = raw_shunt * 0.01f;
     }
 
-    // current register
     {
         uint16_t raw_u16;
-        ESP_ERROR_CHECK(ina219_read_reg16(INA219_REG_CURRENT, &raw_u16));
+        err = ina219_read_reg16_retry(INA219_REG_CURRENT, &raw_u16);
+        if (err != ESP_OK)
+        {
+            return err;
+        }
         raw_current = (int16_t)raw_u16;
         *current_ma_reg = raw_current * (INA219_CURRENT_LSB_A * 1000.0f);
     }
 
-    // power register
     {
         uint16_t raw_u16;
-        ESP_ERROR_CHECK(ina219_read_reg16(INA219_REG_POWER, &raw_u16));
+        err = ina219_read_reg16_retry(INA219_REG_POWER, &raw_u16);
+        if (err != ESP_OK)
+        {
+            return err;
+        }
         raw_power = raw_u16;
         *power_mw_reg = raw_power * 2.0f;
     }
 
-    // manual calculation
     *current_ma_manual = (*shunt_mv) / INA219_RSHUNT_OHM; // mV / ohm = mA
     *power_mw_manual = (*bus_v) * (*current_ma_manual);   // V * mA = mW
 
@@ -490,7 +702,48 @@ static esp_err_t max30102_apply_profile(const max30102_profile_t *profile)
     ESP_ERROR_CHECK(max30102_write_reg(REG_LED2_PA, profile->led2_pa));
     ESP_ERROR_CHECK(max30102_write_reg(REG_MODE_CONFIG, profile->mode_config));
 
+    max30102_dump_profile_regs(profile->name);
+
     return ESP_OK;
+}
+
+static void max30102_dump_profile_regs(const char *name)
+{
+    uint8_t fifo_cfg = 0;
+    uint8_t spo2_cfg = 0;
+    uint8_t led1 = 0;
+    uint8_t led2 = 0;
+    uint8_t mode = 0;
+
+    if (max30102_read_reg(REG_FIFO_CONFIG, &fifo_cfg) != ESP_OK)
+    {
+        return;
+    }
+    if (max30102_read_reg(REG_SPO2_CONFIG, &spo2_cfg) != ESP_OK)
+    {
+        return;
+    }
+    if (max30102_read_reg(REG_LED1_PA, &led1) != ESP_OK)
+    {
+        return;
+    }
+    if (max30102_read_reg(REG_LED2_PA, &led2) != ESP_OK)
+    {
+        return;
+    }
+    if (max30102_read_reg(REG_MODE_CONFIG, &mode) != ESP_OK)
+    {
+        return;
+    }
+
+    ESP_LOGI(TAG,
+             "[%s] FIFO=0x%02X SPO2=0x%02X LED1=0x%02X LED2=0x%02X MODE=0x%02X",
+             (name != NULL) ? name : "profile",
+             fifo_cfg,
+             spo2_cfg,
+             led1,
+             led2,
+             mode);
 }
 
 static uint32_t millis_now(void)
@@ -578,8 +831,7 @@ void app_main(void)
     float last_p_man = 0.0f;
     uint32_t last_ina_read_ms = 0;
 
-    scheduler_ctx_t scheduler;
-    scheduler_init(&scheduler, state_from_profile(active_profile));
+    scheduler_init(&g_scheduler, state_from_profile(active_profile), active_profile);
 
     while (1)
     {
@@ -590,10 +842,12 @@ void app_main(void)
             float shunt_mv = 0.0f;
             float i_reg = 0.0f;
             float p_reg = 0.0f;
+            last_ina_read_ms = now_ms;
 
-            if (ina219_read_all(&last_bus_v, &shunt_mv, &i_reg, &p_reg, &last_i_man, &last_p_man) == ESP_OK)
+            esp_err_t ina_err = ina219_read_all(&last_bus_v, &shunt_mv, &i_reg, &p_reg, &last_i_man, &last_p_man);
+            if (ina_err != ESP_OK)
             {
-                last_ina_read_ms = now_ms;
+                ESP_LOGW(TAG, "INA219 read failed: %s", esp_err_to_name(ina_err));
             }
         }
 
@@ -607,21 +861,26 @@ void app_main(void)
             }
 
 #if RUN_MODE == RUN_MODE_ADAPTIVE
-            scheduler_push_sample(&scheduler, ir);
-            if (scheduler_window_ready(&scheduler))
+            scheduler_push_sample(&g_scheduler, ir);
+            if (scheduler_window_ready(&g_scheduler))
             {
                 uint8_t quality_pass = 0U;
                 float difficulty_proxy = 1.0f;
-                scheduler_compute_window_metrics(&scheduler, &quality_pass, &difficulty_proxy);
-                scheduler_maybe_switch(&scheduler, quality_pass, difficulty_proxy, &active_profile, &active_profile_idx);
-                scheduler_reset_window(&scheduler);
+                scheduler_compute_window_metrics(&g_scheduler, &quality_pass, &difficulty_proxy);
+                scheduler_maybe_switch(&g_scheduler,
+                                       quality_pass,
+                                       g_scheduler.last_ac_best,
+                                       difficulty_proxy,
+                                       &active_profile,
+                                       &active_profile_idx);
+                scheduler_reset_window(&g_scheduler);
             }
 #endif
 
             uint32_t ts = millis_now();
-            uint8_t state_id = (uint8_t)scheduler.state;
-            uint8_t quality_pass_log = scheduler.last_quality_pass;
-            float difficulty_proxy_log = scheduler.last_difficulty_proxy;
+            uint8_t state_id = (uint8_t)g_scheduler.state;
+            uint8_t quality_pass_log = g_scheduler.last_quality_pass;
+            float difficulty_proxy_log = g_scheduler.last_difficulty_proxy;
 
             printf("%" PRIu32 ",%u,%u,%u,%.3f,%" PRIu32 ",%" PRIu32 ",%.3f,%.3f,%.3f\n",
                    ts,
